@@ -1,0 +1,28 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal editorial page sheet -->
+    <path
+        android:fillColor="#FAF8F4"
+        android:pathData="M34,24 L62,24 L74,36 L74,84 L34,84 Z" />
+    <!-- Folded corner -->
+    <path
+        android:fillColor="#D8D2C6"
+        android:pathData="M62,24 L62,36 L74,36 Z" />
+    <!-- Editorial typography lines -->
+    <path
+        android:fillColor="#263849"
+        android:pathData="M42,44 L66,44 L66,48 L42,48 Z" />
+    <path
+        android:fillColor="#5B6E80"
+        android:pathData="M42,54 L66,54 L66,57 L42,57 Z" />
+    <path
+        android:fillColor="#5B6E80"
+        android:pathData="M42,62 L60,62 L60,65 L42,65 Z" />
+    <!-- Subtle editing cursor accent -->
+    <path
+        android:fillColor="#C66B3D"
+        android:pathData="M62,60 L64.5,60 L64.5,73 L62,73 Z" />
+</vector>

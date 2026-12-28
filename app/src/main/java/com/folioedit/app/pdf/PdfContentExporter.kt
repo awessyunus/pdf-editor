@@ -9,6 +9,7 @@ import com.folioedit.app.model.CleanDraftExportConfig
 import com.folioedit.app.model.DocumentEditSnapshot
 import com.folioedit.app.model.FontFamilyOption
 import com.folioedit.app.model.PageEdits
+import com.folioedit.app.model.PdfFontMetadata
 import com.folioedit.app.model.PdfVisualRect
 import com.folioedit.app.model.ShapeElement
 import com.folioedit.app.model.ShapeKind
@@ -20,19 +21,25 @@ import com.tom_roush.pdfbox.pdmodel.PDPage
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
 import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
+import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 /**
  * Writes pending edits cleanly into a valid PDF file via PDFBox [PDPageContentStream],
- * handling background masking, word wrapping, alignment, images, redactions/shapes,
- * highlights/underlines, and Clean Draft multi-page typesetting.
+ * using [AutoFontResolver] to preserve exact original PDF fonts (Priority 1) or embed
+ * metric-matched / weight-matched TrueType fonts via `PDType0Font.load` (Priority 2),
+ * tightening the background erase rectangle to the exact glyph ascent/descent box.
  */
-class PdfContentExporter {
+class PdfContentExporter(
+    private val autoFontResolver: AutoFontResolver? = null
+) {
 
     /**
      * Applies [snapshot] onto [sourcePdfFile] and writes the resulting PDF to [destinationPdfFile].
@@ -44,11 +51,12 @@ class PdfContentExporter {
     ) = withContext(Dispatchers.IO) {
         val tempFile = File(destinationPdfFile.parentFile, "${destinationPdfFile.name}.tmp")
         PDDocument.load(sourcePdfFile).use { document ->
+            val exportFontCache = mutableMapOf<String, PDType0Font>()
             for ((pageIndex, pageEdits) in snapshot.pageEdits) {
                 if (pageEdits.isEmpty) continue
                 if (pageIndex !in 0 until document.numberOfPages) continue
                 val page = document.getPage(pageIndex)
-                applyPageEdits(document, page, pageEdits)
+                applyPageEdits(document, page, pageEdits, exportFontCache)
             }
             document.save(tempFile)
         }
@@ -103,7 +111,7 @@ class PdfContentExporter {
             val cleanTitle = config.title.trim()
             if (cleanTitle.isNotEmpty()) {
                 val titleSize = (config.bodyFontSizePt * 1.75f).coerceIn(18f, 26f)
-                val titleLines = wrapTextToWidth(cleanTitle, boldFont, titleSize, contentWidth)
+                val titleLines = wrapTextToWidth(cleanTitle, boldFont, titleSize, contentWidth, isUnicodeFont = false)
                 stream.setNonStrokingColor(28, 28, 26)
                 for (line in titleLines) {
                     ensureSpace(titleSize * 1.3f)
@@ -111,11 +119,10 @@ class PdfContentExporter {
                     stream.beginText()
                     stream.setFont(boldFont, titleSize)
                     stream.newLineAtOffset(margin, cursorY)
-                    stream.showText(sanitizeForType1Font(line, boldFont))
+                    stream.showText(sanitizeForFont(line, boldFont, isUnicodeFont = false))
                     stream.endText()
                     cursorY -= titleSize * 0.35f
                 }
-                // Subtle hairline rule under title
                 cursorY -= 4f
                 stream.setStrokingColor(209, 204, 196)
                 stream.setLineWidth(0.75f)
@@ -125,7 +132,6 @@ class PdfContentExporter {
                 cursorY -= 20f
             }
 
-            // Parse markdown-lite paragraphs (# H1, ## H2, --- divider/page break, > quote, normal body)
             val paragraphs = draftText
                 .replace("\r\n", "\n")
                 .split(Regex("\n{2,}"))
@@ -143,7 +149,7 @@ class PdfContentExporter {
                     rawPara.startsWith("# ") -> {
                         val heading = rawPara.removePrefix("# ").trim()
                         val hSize = (config.bodyFontSizePt * 1.45f).coerceIn(15f, 22f)
-                        val lines = wrapTextToWidth(heading, boldFont, hSize, contentWidth)
+                        val lines = wrapTextToWidth(heading, boldFont, hSize, contentWidth, isUnicodeFont = false)
                         cursorY -= 8f
                         stream.setNonStrokingColor(28, 28, 26)
                         for (line in lines) {
@@ -152,7 +158,7 @@ class PdfContentExporter {
                             stream.beginText()
                             stream.setFont(boldFont, hSize)
                             stream.newLineAtOffset(margin, cursorY)
-                            stream.showText(sanitizeForType1Font(line, boldFont))
+                            stream.showText(sanitizeForFont(line, boldFont, isUnicodeFont = false))
                             stream.endText()
                             cursorY -= hSize * 0.35f
                         }
@@ -162,7 +168,7 @@ class PdfContentExporter {
                     rawPara.startsWith("## ") -> {
                         val heading = rawPara.removePrefix("## ").trim()
                         val hSize = (config.bodyFontSizePt * 1.22f).coerceIn(13f, 18f)
-                        val lines = wrapTextToWidth(heading, boldFont, hSize, contentWidth)
+                        val lines = wrapTextToWidth(heading, boldFont, hSize, contentWidth, isUnicodeFont = false)
                         cursorY -= 6f
                         stream.setNonStrokingColor(41, 56, 71)
                         for (line in lines) {
@@ -171,7 +177,7 @@ class PdfContentExporter {
                             stream.beginText()
                             stream.setFont(boldFont, hSize)
                             stream.newLineAtOffset(margin, cursorY)
-                            stream.showText(sanitizeForType1Font(line, boldFont))
+                            stream.showText(sanitizeForFont(line, boldFont, isUnicodeFont = false))
                             stream.endText()
                             cursorY -= hSize * 0.32f
                         }
@@ -182,7 +188,7 @@ class PdfContentExporter {
                         val quote = rawPara.lines().joinToString(" ") { it.removePrefix("> ").trim() }
                         val qSize = config.bodyFontSizePt
                         val lineStep = qSize * config.lineSpacingMultiplier
-                        val lines = wrapTextToWidth(quote, italicFont, qSize, contentWidth - 20f)
+                        val lines = wrapTextToWidth(quote, italicFont, qSize, contentWidth - 20f, isUnicodeFont = false)
                         val blockHeight = lines.size * lineStep + 12f
                         ensureSpace(blockHeight)
 
@@ -201,7 +207,7 @@ class PdfContentExporter {
                             stream.beginText()
                             stream.setFont(italicFont, qSize)
                             stream.newLineAtOffset(margin + 14f, cursorY)
-                            stream.showText(sanitizeForType1Font(line, italicFont))
+                            stream.showText(sanitizeForFont(line, italicFont, isUnicodeFont = false))
                             stream.endText()
                             cursorY -= (lineStep - qSize)
                         }
@@ -212,7 +218,7 @@ class PdfContentExporter {
                         val bodySize = config.bodyFontSizePt
                         val lineStep = bodySize * config.lineSpacingMultiplier
                         val joined = rawPara.lines().joinToString(" ") { it.trim() }
-                        val lines = wrapTextToWidth(joined, regularFont, bodySize, contentWidth)
+                        val lines = wrapTextToWidth(joined, regularFont, bodySize, contentWidth, isUnicodeFont = false)
                         stream.setNonStrokingColor(36, 36, 33)
                         for (line in lines) {
                             ensureSpace(lineStep)
@@ -220,7 +226,7 @@ class PdfContentExporter {
                             stream.beginText()
                             stream.setFont(regularFont, bodySize)
                             stream.newLineAtOffset(margin, cursorY)
-                            stream.showText(sanitizeForType1Font(line, regularFont))
+                            stream.showText(sanitizeForFont(line, regularFont, isUnicodeFont = false))
                             stream.endText()
                             cursorY -= (lineStep - bodySize)
                         }
@@ -230,7 +236,6 @@ class PdfContentExporter {
             }
             stream.close()
 
-            // Add subtle page numbers in footer
             if (config.includePageNumbers) {
                 val total = document.numberOfPages
                 for (i in 0 until total) {
@@ -238,7 +243,7 @@ class PdfContentExporter {
                     PDPageContentStream(document, p, PDPageContentStream.AppendMode.APPEND, true, true).use { footer ->
                         val label = "${i + 1} / $total"
                         val fSize = 9.5f
-                        val labelW = safeStringWidth(regularFont, label, fSize)
+                        val labelW = safeStringWidth(regularFont, label, fSize, isUnicodeFont = false)
                         footer.setNonStrokingColor(122, 120, 115)
                         footer.beginText()
                         footer.setFont(regularFont, fSize)
@@ -264,7 +269,8 @@ class PdfContentExporter {
     private fun applyPageEdits(
         document: PDDocument,
         page: PDPage,
-        edits: PageEdits
+        edits: PageEdits,
+        exportFontCache: MutableMap<String, PDType0Font>
     ) {
         val cropBox = page.cropBox
         val visualDims = PdfCoordinateMapper.visualDimensions(cropBox, page.rotation)
@@ -280,7 +286,7 @@ class PdfContentExporter {
             stream.saveGraphicsState()
             stream.transform(visualToPageMatrix)
 
-            // 1. Highlights & Underlines (translucent)
+            // 1. Highlights & Underlines
             for (annotation in edits.annotations) {
                 drawAnnotation(stream, annotation, visualDims.heightPt)
             }
@@ -295,14 +301,14 @@ class PdfContentExporter {
                 drawShape(stream, shape, visualDims.heightPt)
             }
 
-            // 4. Edited existing text blocks (mask original bounds with sampled local background, then draw wrapped text)
+            // 4. Edited existing text blocks (tight glyph ascent/descent mask + auto-matched font)
             for (textEdit in edits.textEdits.values) {
-                drawTextBlockEdit(stream, textEdit, visualDims.heightPt)
+                drawTextBlockEdit(document, page, stream, textEdit, visualDims.heightPt, exportFontCache)
             }
 
             // 5. Newly added text boxes
             for (textBox in edits.addedTextBoxes) {
-                drawAddedTextBox(stream, textBox, visualDims.heightPt)
+                drawAddedTextBox(document, page, stream, textBox, visualDims.heightPt, exportFontCache)
             }
 
             stream.restoreGraphicsState()
@@ -310,19 +316,16 @@ class PdfContentExporter {
     }
 
     private fun drawTextBlockEdit(
+        document: PDDocument,
+        page: PDPage,
         stream: PDPageContentStream,
         edit: TextBlockEdit,
-        visualHeightPt: Float
+        visualHeightPt: Float,
+        exportFontCache: MutableMap<String, PDType0Font>
     ) {
-        // Slightly expand mask to cleanly cover original anti-aliased glyph edges & descenders
-        val maskPad = 1.8f
-        val maskVisualRect = PdfVisualRect(
-            left = (edit.originalBounds.left - maskPad).coerceAtLeast(0f),
-            top = (edit.originalBounds.top - maskPad).coerceAtLeast(0f),
-            width = edit.originalBounds.width + maskPad * 2f,
-            height = edit.originalBounds.height + maskPad * 2f
-        )
-        val maskBl = PdfCoordinateMapper.topLeftToBottomLeftRect(maskVisualRect, visualHeightPt)
+        // Tightened background erase rectangle matching exact glyph ascent/descent bounds
+        // so nearby underlines, horizontal rules, and table borders stay completely intact.
+        val maskBl = PdfCoordinateMapper.topLeftToBottomLeftRect(edit.tightMaskBounds, visualHeightPt)
 
         stream.saveGraphicsState()
         setNonStrokingArgb(stream, edit.sampledBackgroundArgb)
@@ -330,21 +333,62 @@ class PdfContentExporter {
         stream.fill()
         stream.restoreGraphicsState()
 
-        if (edit.editedText.isNotEmpty()) {
-            drawWrappedTextInRect(
-                stream = stream,
-                text = edit.editedText,
-                bounds = edit.editedBounds,
-                style = edit.style,
-                visualHeightPt = visualHeightPt
-            )
+        if (edit.editedText.isEmpty()) return
+
+        val resolved = autoFontResolver?.resolveForPdfExport(
+            document = document,
+            page = page,
+            metadata = edit.originalTypography,
+            editedText = edit.editedText,
+            style = edit.style,
+            exportFontCache = exportFontCache
+        ) ?: AutoFontResolver.ResolvedPdfFont.StandardFallback(
+            resolveFont(edit.style.fontFamily, edit.style.fontWeight >= 650, edit.style.isItalic)
+        )
+
+        val wasMovedOrResized = abs(edit.editedBounds.left - edit.originalBounds.left) > 1.5f ||
+            abs(edit.editedBounds.top - edit.originalBounds.top) > 1.5f
+
+        val typography = edit.originalTypography
+        val exactStartX = if (!wasMovedOrResized && typography.exactLeftPt > 0f) {
+            typography.exactLeftPt
+        } else {
+            edit.editedBounds.left
         }
+        val exactFirstBaselineY = if (!wasMovedOrResized && typography.exactBaselineYPt > 0f) {
+            typography.exactBaselineYPt
+        } else {
+            edit.editedBounds.top + edit.style.fontSizePt * 0.88f
+        }
+        val sizeRatio = (edit.style.fontSizePt / typography.renderedFontSizePt.coerceAtLeast(4f)).coerceIn(0.4f, 4f)
+        val exactLeading = (typography.lineSpacingPt * sizeRatio).coerceAtLeast(edit.style.fontSizePt * 1.12f)
+
+        val layoutBounds = PdfVisualRect(
+            left = exactStartX,
+            top = edit.editedBounds.top,
+            width = edit.editedBounds.width.coerceAtLeast(edit.tightMaskBounds.width),
+            height = edit.editedBounds.height
+        )
+
+        drawResolvedWrappedText(
+            stream = stream,
+            text = edit.editedText,
+            bounds = layoutBounds,
+            firstBaselineVisualY = exactFirstBaselineY,
+            lineSpacingPt = exactLeading,
+            style = edit.style,
+            resolvedFont = resolved,
+            visualHeightPt = visualHeightPt
+        )
     }
 
     private fun drawAddedTextBox(
+        document: PDDocument,
+        page: PDPage,
         stream: PDPageContentStream,
         textBox: AddedTextBox,
-        visualHeightPt: Float
+        visualHeightPt: Float,
+        exportFontCache: MutableMap<String, PDType0Font>
     ) {
         val bg = textBox.backgroundArgb
         if (bg != null) {
@@ -360,45 +404,72 @@ class PdfContentExporter {
             }
         }
 
-        if (textBox.text.isNotEmpty()) {
-            val innerRect = PdfVisualRect(
-                left = textBox.bounds.left + 4f,
-                top = textBox.bounds.top + 3f,
-                width = (textBox.bounds.width - 8f).coerceAtLeast(12f),
-                height = (textBox.bounds.height - 6f).coerceAtLeast(12f)
-            )
-            drawWrappedTextInRect(
-                stream = stream,
-                text = textBox.text,
-                bounds = innerRect,
-                style = textBox.style,
-                visualHeightPt = visualHeightPt
-            )
-        }
+        if (textBox.text.isEmpty()) return
+
+        val innerRect = PdfVisualRect(
+            left = textBox.bounds.left + 4f,
+            top = textBox.bounds.top + 3f,
+            width = (textBox.bounds.width - 8f).coerceAtLeast(12f),
+            height = (textBox.bounds.height - 6f).coerceAtLeast(12f)
+        )
+
+        val resolved = autoFontResolver?.resolveForPdfExport(
+            document = document,
+            page = page,
+            metadata = null,
+            editedText = textBox.text,
+            style = textBox.style,
+            exportFontCache = exportFontCache
+        ) ?: AutoFontResolver.ResolvedPdfFont.StandardFallback(
+            resolveFont(textBox.style.fontFamily, textBox.style.fontWeight >= 650, textBox.style.isItalic)
+        )
+
+        drawResolvedWrappedText(
+            stream = stream,
+            text = textBox.text,
+            bounds = innerRect,
+            firstBaselineVisualY = innerRect.top + textBox.style.fontSizePt * 0.90f,
+            lineSpacingPt = textBox.style.fontSizePt * 1.28f,
+            style = textBox.style,
+            resolvedFont = resolved,
+            visualHeightPt = visualHeightPt
+        )
     }
 
-    private fun drawWrappedTextInRect(
+    private fun drawResolvedWrappedText(
         stream: PDPageContentStream,
         text: String,
         bounds: PdfVisualRect,
+        firstBaselineVisualY: Float,
+        lineSpacingPt: Float,
         style: TextStyleSpec,
+        resolvedFont: AutoFontResolver.ResolvedPdfFont,
         visualHeightPt: Float
     ) {
-        val font = resolveFont(style.fontFamily, style.isBold, style.isItalic)
-        val fontSize = style.fontSizePt.coerceIn(6f, 96f)
-        val leading = fontSize * 1.28f
-        val maxWidth = bounds.width.coerceAtLeast(fontSize * 2f)
-        val lines = wrapTextToWidth(text, font, fontSize, maxWidth)
+        val font = resolvedFont.font
+        val isUnicode = resolvedFont.isUnicodeCapable
+        val fontSize = style.fontSizePt.coerceIn(5f, 120f)
+        val hzScale = style.horizontalScalingPercent.coerceIn(50f, 160f)
+        val effectiveWrapWidth = (bounds.width / (hzScale / 100f)).coerceAtLeast(fontSize * 2f)
+        val lines = wrapTextToWidth(text, font, fontSize, effectiveWrapWidth, isUnicodeFont = isUnicode)
 
         stream.saveGraphicsState()
         setNonStrokingArgb(stream, style.colorArgb)
 
-        // First line baseline sits ~0.88 * fontSize below top edge of the box
-        var baselineVisualY = bounds.top + fontSize * 0.90f
+        // Reproduce faux-bold stroke rendering mode when preserving the exact original PDFont
+        if (resolvedFont is AutoFontResolver.ResolvedPdfFont.ExactOriginal && resolvedFont.isFauxBold) {
+            stream.setRenderingMode(resolvedFont.renderingMode)
+            setStrokingArgb(stream, style.colorArgb)
+            stream.setLineWidth(resolvedFont.strokeWidthPt.coerceIn(0.15f, 2.5f))
+        } else {
+            stream.setRenderingMode(RenderingMode.FILL)
+        }
+
+        var baselineVisualY = firstBaselineVisualY
 
         for (line in lines) {
-            val safeLine = sanitizeForType1Font(line, font)
-            val lineWidth = safeStringWidth(font, safeLine, fontSize)
+            val safeLine = sanitizeForFont(line, font, isUnicodeFont = isUnicode)
+            val lineWidth = safeStringWidth(font, safeLine, fontSize, isUnicodeFont = isUnicode) * (hzScale / 100f)
             val x = when (style.alignment) {
                 TextAlignmentOption.LEFT -> bounds.left
                 TextAlignmentOption.CENTER -> bounds.left + ((bounds.width - lineWidth) * 0.5f).coerceAtLeast(0f)
@@ -408,11 +479,14 @@ class PdfContentExporter {
 
             stream.beginText()
             stream.setFont(font, fontSize)
+            if (abs(hzScale - 100f) > 0.5f) {
+                stream.setHorizontalScaling(hzScale)
+            }
             stream.newLineAtOffset(blPoint.x, blPoint.y)
             stream.showText(safeLine)
             stream.endText()
 
-            baselineVisualY += leading
+            baselineVisualY += lineSpacingPt
         }
 
         stream.restoreGraphicsState()
@@ -551,15 +625,12 @@ class PdfContentExporter {
             }
         }
 
-        /**
-         * Wraps [text] into lines that fit within [maxWidthPt] using actual PDFBox font glyph widths,
-         * preserving explicit newlines and breaking extra-long tokens cleanly.
-         */
         fun wrapTextToWidth(
             text: String,
             font: PDFont,
             fontSizePt: Float,
-            maxWidthPt: Float
+            maxWidthPt: Float,
+            isUnicodeFont: Boolean = false
         ): List<String> {
             val effectiveMaxWidth = maxWidthPt.coerceAtLeast(fontSizePt * 2f)
             val result = mutableListOf<String>()
@@ -575,7 +646,7 @@ class PdfContentExporter {
 
                 for (word in words) {
                     val candidate = if (currentLine.isEmpty()) word else "$currentLine $word"
-                    val candidateWidth = safeStringWidth(font, candidate, fontSizePt)
+                    val candidateWidth = safeStringWidth(font, candidate, fontSizePt, isUnicodeFont)
                     if (candidateWidth <= effectiveMaxWidth) {
                         currentLine = StringBuilder(candidate)
                     } else {
@@ -583,14 +654,13 @@ class PdfContentExporter {
                             result.add(currentLine.toString())
                             currentLine = StringBuilder()
                         }
-                        if (safeStringWidth(font, word, fontSizePt) <= effectiveMaxWidth) {
+                        if (safeStringWidth(font, word, fontSizePt, isUnicodeFont) <= effectiveMaxWidth) {
                             currentLine.append(word)
                         } else {
-                            // Break very long unbroken words across lines
                             var chunk = StringBuilder()
                             for (ch in word) {
                                 val next = chunk.toString() + ch
-                                if (chunk.isNotEmpty() && safeStringWidth(font, next, fontSizePt) > effectiveMaxWidth) {
+                                if (chunk.isNotEmpty() && safeStringWidth(font, next, fontSizePt, isUnicodeFont) > effectiveMaxWidth) {
                                     result.add(chunk.toString())
                                     chunk = StringBuilder().append(ch)
                                 } else {
@@ -608,8 +678,13 @@ class PdfContentExporter {
             return result
         }
 
-        fun safeStringWidth(font: PDFont, text: String, fontSizePt: Float): Float {
-            val safe = sanitizeForType1Font(text, font)
+        fun safeStringWidth(
+            font: PDFont,
+            text: String,
+            fontSizePt: Float,
+            isUnicodeFont: Boolean = false
+        ): Float {
+            val safe = sanitizeForFont(text, font, isUnicodeFont)
             return try {
                 font.getStringWidth(safe) / 1000f * fontSizePt
             } catch (_: Throwable) {
@@ -617,10 +692,26 @@ class PdfContentExporter {
             }
         }
 
-        /**
-         * Normalizes common Unicode punctuation into WinAnsi-safe equivalents and filters
-         * any glyph not supported by Type 1 standard fonts so PDFBox export never throws.
-         */
+        fun sanitizeForFont(input: String, font: PDFont, isUnicodeFont: Boolean): String {
+            if (!isUnicodeFont) {
+                return sanitizeForType1Font(input, font)
+            }
+            val normalized = input.replace('\t', ' ').replace('\u00A0', ' ')
+            val sb = StringBuilder(normalized.length)
+            for (ch in normalized) {
+                if (ch.code < 32) continue
+                val s = ch.toString()
+                val ok = try {
+                    font.encode(s)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+                if (ok) sb.append(ch) else sb.append(' ')
+            }
+            return sb.toString()
+        }
+
         fun sanitizeForType1Font(input: String, font: PDFont): String {
             val normalized = input
                 .replace('\u2018', '\'')

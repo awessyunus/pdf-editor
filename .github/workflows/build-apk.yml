@@ -31,12 +31,21 @@ jobs:
 
       - name: Run unit tests and assemble Debug APK
         run: |
+          set +e
           if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
             chmod +x ./gradlew
-            ./gradlew testDebugUnitTest assembleDebug --stacktrace
+            ./gradlew testDebugUnitTest assembleDebug --stacktrace 2>&1 | tee gradle-build.log
+            STATUS=${PIPESTATUS[0]}
           else
-            gradle testDebugUnitTest assembleDebug --stacktrace
+            gradle testDebugUnitTest assembleDebug --stacktrace 2>&1 | tee gradle-build.log
+            STATUS=${PIPESTATUS[0]}
           fi
+          if [ "$STATUS" -ne 0 ]; then
+            grep -E "^e: |FAILURE:|> Task .* FAILED|AssertionError|Exception|FAILED$" gradle-build.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit "$STATUS"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4

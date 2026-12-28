@@ -151,7 +151,7 @@ class PdfPageRenderer {
         val scaleX = bitmap.width / pageWidthPt
         val scaleY = bitmap.height / pageHeightPt
 
-        val padPx = 4
+        val padPx = 2
         val leftPx = (bounds.left * scaleX).roundToInt().coerceIn(0, bitmap.width - 1)
         val rightPx = (bounds.right * scaleX).roundToInt().coerceIn(0, bitmap.width - 1)
         val topPx = (bounds.top * scaleY).roundToInt().coerceIn(0, bitmap.height - 1)
@@ -163,7 +163,7 @@ class PdfPageRenderer {
         val leftSampleX = (leftPx - padPx).coerceAtLeast(0)
         val rightSampleX = (rightPx + padPx).coerceAtMost(bitmap.width - 1)
 
-        val steps = 8
+        val steps = 10
         for (i in 0..steps) {
             val t = i.toFloat() / steps
             val sx = (leftPx + (rightPx - leftPx) * t).roundToInt().coerceIn(0, bitmap.width - 1)
@@ -174,10 +174,10 @@ class PdfPageRenderer {
             samplePixels.add(bitmap.getPixel(rightSampleX, sy))
         }
 
-        // Prefer the brightest cluster of perimeter pixels (avoids picking up adjacent text strokes or thin rules)
+        // Prefer lighter perimeter pixels so adjacent dark underlines, borders, or text strokes are ignored
         val lightPixels = samplePixels.filter { pixel ->
             val lum = (Color.red(pixel) * 299 + Color.green(pixel) * 587 + Color.blue(pixel) * 114) / 1000
-            lum >= 165
+            lum >= 180
         }
         val candidates = if (lightPixels.size >= 4) lightPixels else samplePixels
         if (candidates.isEmpty()) return@withContext Color.WHITE
@@ -186,7 +186,7 @@ class PdfPageRenderer {
         val medianG = candidates.map { Color.green(it) }.sorted()[candidates.size / 2]
         val medianB = candidates.map { Color.blue(it) }.sorted()[candidates.size / 2]
 
-        // Snap near-white surfaces to pure white so masks look seamless on standard pages
+        // Snap near-white surfaces to pure white so masks blend invisibly on standard white pages
         if (medianR >= 246 && medianG >= 246 && medianB >= 246 &&
             abs(medianR - medianG) <= 5 && abs(medianG - medianB) <= 5
         ) {

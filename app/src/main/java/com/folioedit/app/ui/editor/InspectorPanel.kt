@@ -19,9 +19,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.FormatAlignLeft
 import androidx.compose.material.icons.automirrored.outlined.FormatAlignRight
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.FormatAlignCenter
-import androidx.compose.material.icons.outlined.FormatBold
 import androidx.compose.material.icons.outlined.FormatItalic
 import androidx.compose.material.icons.outlined.Remove
 import androidx.compose.material.icons.outlined.Restore
@@ -35,8 +35,10 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.folioedit.app.model.AddedImageElement
 import com.folioedit.app.model.AddedTextBox
@@ -45,12 +47,14 @@ import com.folioedit.app.model.AnnotationKind
 import com.folioedit.app.model.EditorTool
 import com.folioedit.app.model.FontFamilyOption
 import com.folioedit.app.model.OpenDocumentInfo
+import com.folioedit.app.model.PdfFontMetadata
 import com.folioedit.app.model.SelectedElement
 import com.folioedit.app.model.ShapeElement
 import com.folioedit.app.model.ShapeKind
 import com.folioedit.app.model.TextAlignmentOption
 import com.folioedit.app.model.TextBlockEdit
 import com.folioedit.app.model.TextStyleSpec
+import com.folioedit.app.pdf.AutoFontResolver
 import com.folioedit.app.ui.components.ColorSwatchRow
 import com.folioedit.app.ui.components.HairlineDivider
 import com.folioedit.app.ui.components.MinimalSegmentedRow
@@ -60,11 +64,15 @@ import com.folioedit.app.ui.theme.EditorialShapeColors
 import com.folioedit.app.ui.theme.EditorialTextColors
 import com.folioedit.app.ui.theme.LocalFolioWorkspacePalette
 import com.folioedit.app.viewmodel.FolioEditUiState
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.round
 import kotlin.math.roundToInt
 
 @Composable
 fun InspectorPanel(
     uiState: FolioEditUiState,
+    resolveComposeFont: (PdfFontMetadata?, String, TextStyleSpec) -> AutoFontResolver.ResolvedComposeFont,
     onUpdateExistingText: (Int, String, String) -> Unit,
     onUpdateExistingTextStyle: (Int, String, (TextStyleSpec) -> TextStyleSpec) -> Unit,
     onRevertExistingText: (Int, String) -> Unit,
@@ -114,8 +122,12 @@ fun InspectorPanel(
                 is SelectedElement.ExistingText -> {
                     val edit = pageEdits?.textEdits?.get(selection.id)
                     if (edit != null) {
+                        val resolved = remember(edit.originalTypography, edit.editedText, edit.style) {
+                            resolveComposeFont(edit.originalTypography, edit.editedText, edit.style)
+                        }
                         ExistingTextInspector(
                             edit = edit,
+                            resolvedFontSource = resolved.sourceDescription,
                             onTextChange = { onUpdateExistingText(selection.pageIndex, selection.id, it) },
                             onStyleChange = { transform ->
                                 onUpdateExistingTextStyle(selection.pageIndex, selection.id, transform)
@@ -194,10 +206,110 @@ fun InspectorPanel(
 @Composable
 private fun ExistingTextInspector(
     edit: TextBlockEdit,
+    resolvedFontSource: String,
     onTextChange: (String) -> Unit,
     onStyleChange: ((TextStyleSpec) -> TextStyleSpec) -> Unit,
     onRevert: () -> Unit
 ) {
+    val palette = LocalFolioWorkspacePalette.current
+    val meta = edit.originalTypography
+    val autoLabel = meta.formatAutoLabel(
+        currentSizePt = edit.style.fontSizePt,
+        currentWeight = edit.style.fontWeight,
+        currentItalic = edit.style.isItalic
+    )
+
+    // Automatic detected typography banner (defaults to "Match Original")
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (edit.style.matchOriginalFont) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = BorderStroke(
+            1.dp,
+            if (edit.style.matchOriginalFont) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+            } else {
+                palette.hairlineBorder
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = autoLabel,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = if (edit.style.matchOriginalFont) {
+                    "Match Original active · $resolvedFontSource"
+                } else {
+                    "Manual override · Original: ${meta.cleanFontName} (${meta.numericWeight})"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Surface(
+                onClick = {
+                    onStyleChange { current ->
+                        if (!current.matchOriginalFont) {
+                            current.copy(
+                                matchOriginalFont = true,
+                                fontSizePt = meta.renderedFontSizePt,
+                                fontWeight = meta.numericWeight,
+                                isBold = meta.numericWeight >= 650,
+                                isItalic = meta.isItalic,
+                                colorArgb = meta.colorArgb,
+                                horizontalScalingPercent = meta.horizontalScalingPercent
+                            )
+                        } else {
+                            current.copy(matchOriginalFont = false)
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(7.dp),
+                color = if (edit.style.matchOriginalFont) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.surface
+                },
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+            ) {
+                Text(
+                    text = if (edit.style.matchOriginalFont) "Match Original ✓" else "Restore Match Original",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (edit.style.matchOriginalFont) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                )
+            }
+        }
+    }
+
     SectionLabel("Content")
     OutlinedTextField(
         value = edit.editedText,
@@ -211,7 +323,11 @@ private fun ExistingTextInspector(
 
     TypographyControls(
         style = edit.style,
-        onStyleChange = onStyleChange
+        detectedColorArgb = meta.colorArgb,
+        onStyleChange = onStyleChange,
+        onManualFamilySelected = { family ->
+            onStyleChange { it.copy(fontFamily = family, matchOriginalFont = false) }
+        }
     )
 
     HairlineDivider()
@@ -246,7 +362,11 @@ private fun AddedTextBoxInspector(
 
     TypographyControls(
         style = box.style,
-        onStyleChange = { transform -> onUpdate { it.copy(style = transform(it.style)) } }
+        detectedColorArgb = null,
+        onStyleChange = { transform -> onUpdate { it.copy(style = transform(it.style)) } },
+        onManualFamilySelected = { family ->
+            onUpdate { it.copy(style = it.style.copy(fontFamily = family, matchOriginalFont = false)) }
+        }
     )
 
     HairlineDivider()
@@ -256,15 +376,49 @@ private fun AddedTextBoxInspector(
 @Composable
 private fun TypographyControls(
     style: TextStyleSpec,
-    onStyleChange: ((TextStyleSpec) -> TextStyleSpec) -> Unit
+    detectedColorArgb: Int?,
+    onStyleChange: ((TextStyleSpec) -> TextStyleSpec) -> Unit,
+    onManualFamilySelected: (FontFamilyOption) -> Unit
 ) {
+    val weightPresets = remember {
+        listOf(
+            300 to "Light",
+            400 to "Reg",
+            500 to "Med",
+            600 to "Semi",
+            700 to "Bold"
+        )
+    }
+
+    val colorSwatches = remember(detectedColorArgb) {
+        if (detectedColorArgb != null && detectedColorArgb !in EditorialTextColors) {
+            listOf(detectedColorArgb) + EditorialTextColors
+        } else {
+            EditorialTextColors
+        }
+    }
+
+    val sizeDisplay = if (abs(style.fontSizePt - round(style.fontSizePt)) < 0.15f) {
+        "${round(style.fontSizePt).toInt()} pt"
+    } else {
+        String.format(Locale.US, "%.1f pt", style.fontSizePt)
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        SectionLabel("Typeface")
+        SectionLabel(if (style.matchOriginalFont) "Override Typeface (Optional)" else "Typeface")
         MinimalSegmentedRow(
             options = FontFamilyOption.entries,
             selected = style.fontFamily,
             labelFor = { it.displayName },
-            onSelect = { family -> onStyleChange { it.copy(fontFamily = family) } }
+            onSelect = onManualFamilySelected
+        )
+
+        SectionLabel("Weight (${PdfFontMetadata.weightNameFor(style.fontWeight)} · ${style.fontWeight})")
+        MinimalSegmentedRow(
+            options = weightPresets,
+            selected = weightPresets.minBy { abs(it.first - style.fontWeight) },
+            labelFor = { it.second },
+            onSelect = { (w, _) -> onStyleChange { it.withWeight(w) } }
         )
 
         SectionLabel("Size & Style")
@@ -276,20 +430,20 @@ private fun TypographyControls(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(
                     onClick = {
-                        onStyleChange { it.copy(fontSizePt = (it.fontSizePt - 1f).coerceAtLeast(7f)) }
+                        onStyleChange { it.copy(fontSizePt = (it.fontSizePt - 0.5f).coerceAtLeast(6f)) }
                     },
                     modifier = Modifier.size(32.dp)
                 ) {
                     Icon(Icons.Outlined.Remove, contentDescription = "Decrease font size", modifier = Modifier.size(16.dp))
                 }
                 Text(
-                    text = "${style.fontSizePt.roundToInt()} pt",
+                    text = sizeDisplay,
                     style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.padding(horizontal = 6.dp)
                 )
                 IconButton(
                     onClick = {
-                        onStyleChange { it.copy(fontSizePt = (it.fontSizePt + 1f).coerceAtMost(64f)) }
+                        onStyleChange { it.copy(fontSizePt = (it.fontSizePt + 0.5f).coerceAtMost(72f)) }
                     },
                     modifier = Modifier.size(32.dp)
                 ) {
@@ -297,26 +451,18 @@ private fun TypographyControls(
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StyleToggleSquare(
-                    icon = Icons.Outlined.FormatBold,
-                    contentDescription = "Bold",
-                    checked = style.isBold,
-                    onClick = { onStyleChange { it.copy(isBold = !it.isBold) } }
-                )
-                StyleToggleSquare(
-                    icon = Icons.Outlined.FormatItalic,
-                    contentDescription = "Italic",
-                    checked = style.isItalic,
-                    onClick = { onStyleChange { it.copy(isItalic = !it.isItalic) } }
-                )
-            }
+            StyleToggleSquare(
+                icon = Icons.Outlined.FormatItalic,
+                contentDescription = "Italic",
+                checked = style.isItalic,
+                onClick = { onStyleChange { it.copy(isItalic = !it.isItalic) } }
+            )
         }
 
         Slider(
-            value = style.fontSizePt.coerceIn(7f, 48f),
-            onValueChange = { v -> onStyleChange { it.copy(fontSizePt = v) } },
-            valueRange = 7f..48f
+            value = style.fontSizePt.coerceIn(6f, 48f),
+            onValueChange = { v -> onStyleChange { it.copy(fontSizePt = (v * 2f).roundToInt() / 2f) } },
+            valueRange = 6f..48f
         )
 
         SectionLabel("Alignment")
@@ -349,7 +495,7 @@ private fun TypographyControls(
 
         SectionLabel("Ink Color")
         ColorSwatchRow(
-            colorsArgb = EditorialTextColors,
+            colorsArgb = colorSwatches,
             selectedArgb = style.colorArgb,
             onSelect = { argb -> onStyleChange { it.copy(colorArgb = argb) } }
         )
@@ -514,7 +660,7 @@ private fun EmptySelectionOverview(
             Text(
                 text = when (activeTool) {
                     EditorTool.HAND -> "Pinch to zoom, double-tap to zoom in, or tap any placed element to edit its properties."
-                    EditorTool.EDIT_TEXT -> "Tap any dashed text block on the page to edit wording, font, size, color, and alignment directly in place."
+                    EditorTool.EDIT_TEXT -> "Tap any dashed text block on the page. FolioEdit automatically matches the PDF's exact font, weight, size, and ink color."
                     EditorTool.ADD_TEXT -> "Tap anywhere on the page to insert a movable, resizable text box."
                     EditorTool.ADD_IMAGE -> "Choose an image from your tablet gallery to place and resize on the page."
                     EditorTool.REDACT_SHAPE -> "Tap anywhere on the page to place a redaction or callout box."

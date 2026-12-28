@@ -28,10 +28,12 @@ import com.folioedit.app.model.TextBlockEdit
 import com.folioedit.app.model.TextStyleSpec
 import com.folioedit.app.model.ThemeMode
 import com.folioedit.app.model.WorkspaceMode
+import com.folioedit.app.model.PdfFontMetadata
+import com.folioedit.app.pdf.AutoFontResolver
 import com.folioedit.app.pdf.PdfContentExporter
 import com.folioedit.app.pdf.PdfPageOrganizerEngine
 import com.folioedit.app.pdf.PdfPageRenderer
-import com.folioedit.app.pdf.PdfTextBlockExtractor
+import com.folioedit.app.pdf.PdfTypographyExtractor
 import com.folioedit.app.pdf.SamplePdfGenerator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,18 +77,29 @@ data class FolioEditUiState(
 
 /**
  * Single source of truth surviving tablet configuration changes (landscape <-> portrait rotation),
- * holding the open PDF, current page, zoom/pan viewport, detected text blocks, undo/redo history,
- * Clean Draft state, and Page Organizer operations.
+ * holding the open PDF, current page, zoom/pan viewport, detected text blocks with full typography
+ * metadata, undo/redo history, Clean Draft state, and Page Organizer operations.
  */
 class FolioEditViewModel(application: Application) : AndroidViewModel(application) {
 
     private val recentsRepo = RecentDocumentsRepository(application)
     private val storageManager = DocumentStorageManager(application)
     private val pageRenderer = PdfPageRenderer()
-    private val textExtractor = PdfTextBlockExtractor()
-    private val contentExporter = PdfContentExporter()
+    private val autoFontResolver = AutoFontResolver(application)
+    private val typographyExtractor = PdfTypographyExtractor(
+        extractedFontsCacheDir = File(application.cacheDir, "extracted_pdf_fonts")
+    )
+    private val contentExporter = PdfContentExporter(autoFontResolver)
     private val organizerEngine = PdfPageOrganizerEngine()
     private val sampleGenerator = SamplePdfGenerator()
+
+    fun resolveComposeFont(
+        metadata: PdfFontMetadata?,
+        text: String,
+        style: TextStyleSpec
+    ): AutoFontResolver.ResolvedComposeFont {
+        return autoFontResolver.resolveForCompose(metadata, text, style)
+    }
 
     private val _uiState = MutableStateFlow(
         FolioEditUiState(
@@ -414,7 +427,7 @@ class FolioEditViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             setBusy("Extracting document prose for Clean Draft...")
             try {
-                val baseText = textExtractor.extractCleanDraftText(doc.workingFilePath)
+                val baseText = typographyExtractor.extractCleanDraftText(doc.workingFilePath)
                 val existingDraft = _uiState.value.cleanDraftState
                 val nextText = if (existingDraft.isDirty && existingDraft.draftText.isNotBlank()) {
                     existingDraft.draftText
@@ -496,7 +509,7 @@ class FolioEditViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             _uiState.update { it.copy(isExtractingTextBlocks = true) }
             try {
-                val blocks = textExtractor.extractBlocksForPage(doc.workingFilePath, pageIndex)
+                val blocks = typographyExtractor.extractBlocksForPage(doc.workingFilePath, pageIndex)
                 _uiState.update { state ->
                     state.copy(
                         detectedBlocksByPage = state.detectedBlocksByPage + (pageIndex to blocks),
@@ -515,13 +528,13 @@ class FolioEditViewModel(application: Application) : AndroidViewModel(applicatio
         val existingEdit = _uiState.value.currentSnapshot.editsForPage(pageIndex).textEdits[block.id]
 
         if (existingEdit == null) {
-            // Sample local background color asynchronously and create initial edit entry
+            // Sample local background color around tight glyph ascent/descent bounds and auto-match typography
             val pageMeta = _uiState.value.openDocument?.pages?.getOrNull(pageIndex)
             viewModelScope.launch {
                 val sampledColor = if (pageMeta != null) {
                     pageRenderer.sampleLocalBackgroundColor(
                         pageIndex = pageIndex,
-                        bounds = block.bounds,
+                        bounds = block.tightGlyphBounds,
                         pageWidthPt = pageMeta.visualWidthPt,
                         pageHeightPt = pageMeta.visualHeightPt
                     )
@@ -531,10 +544,12 @@ class FolioEditViewModel(application: Application) : AndroidViewModel(applicatio
                 val newEdit = TextBlockEdit(
                     blockId = block.id,
                     originalBounds = block.bounds,
+                    tightMaskBounds = block.tightGlyphBounds,
                     editedBounds = block.bounds,
                     originalText = block.originalText,
                     editedText = block.originalText,
-                    style = block.inferredStyle,
+                    style = block.inferredStyle.copy(matchOriginalFont = true),
+                    originalTypography = block.typography,
                     sampledBackgroundArgb = sampledColor
                 )
                 commitSnapshot { snap ->

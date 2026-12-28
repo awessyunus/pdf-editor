@@ -151,6 +151,9 @@ fun EditorWorkspaceScreen(
                                     uiState = uiState,
                                     isCompactOrMedium = !isExpanded,
                                     renderPage = { pageIdx, edgePx -> viewModel.renderPageBitmap(pageIdx, edgePx) },
+                                    resolveComposeFont = { meta, txt, style ->
+                                        viewModel.resolveComposeFont(meta, txt, style)
+                                    },
                                     onViewportChange = { z, px, py -> viewModel.updateViewport(z, px, py) },
                                     onResetViewport = { viewModel.resetViewport() },
                                     onZoomBy = { viewModel.zoomBy(it) },
@@ -193,6 +196,9 @@ fun EditorWorkspaceScreen(
                                             )
                                             InspectorPanel(
                                                 uiState = uiState,
+                                                resolveComposeFont = { meta, txt, style ->
+                                                    viewModel.resolveComposeFont(meta, txt, style)
+                                                },
                                                 onUpdateExistingText = { pIdx, id, txt ->
                                                     viewModel.updateExistingTextContent(pIdx, id, txt)
                                                 },
@@ -331,6 +337,9 @@ fun EditorWorkspaceScreen(
                 Box(modifier = Modifier.heightIn(min = 240.dp, max = 520.dp)) {
                     InspectorPanel(
                         uiState = uiState,
+                        resolveComposeFont = { meta, txt, style ->
+                            viewModel.resolveComposeFont(meta, txt, style)
+                        },
                         onUpdateExistingText = { pIdx, id, txt ->
                             viewModel.updateExistingTextContent(pIdx, id, txt)
                         },

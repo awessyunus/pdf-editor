@@ -1,6 +1,7 @@
 package com.folioedit.app.pdf
 
 import com.folioedit.app.model.PdfFontMetadata
+import com.tom_roush.pdfbox.cos.COSDictionary
 import com.tom_roush.pdfbox.pdmodel.font.PDFontDescriptor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -42,7 +43,7 @@ class PdfTypographyExtractorTest {
         val semiBold = PdfTypographyExtractor.detectWeightAndStyle("Inter-SemiBold", descriptor = null)
         assertEquals(600, semiBold.numericWeight)
 
-        val descriptorOnly = PDFontDescriptor().apply {
+        val descriptorOnly = PDFontDescriptor(COSDictionary()).apply {
             fontWeight = 300f
             isItalic = true
             isSerif = true

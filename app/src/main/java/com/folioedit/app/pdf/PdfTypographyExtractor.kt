@@ -558,7 +558,7 @@ class PdfTypographyExtractor(
         private val SUBSET_PREFIX_REGEX = Regex("^[A-Z]{6}\\+")
         private val CAMEL_SPLIT_REGEX = Regex("(?<=[a-z])(?=[A-Z])")
         private val STYLE_SUFFIX_REGEX = Regex(
-            "(?i)(?:[-_,\\s]+)?(ExtraLight|UltraLight|SemiBold|DemiBold|ExtraBold|UltraBold|BoldItalic|BoldOblique|LightItalic|MediumItalic|Thin|Light|Book|Regular|Roman|Normal|Medium|Demi|Bold|Heavy|Black|Italic|Oblique|Condensed|Narrow)+$"
+            "(?i)(?:[-_,\\s]+)?(ExtraLight|UltraLight|SemiBold|DemiBold|ExtraBold|UltraBold|BoldItalic|BoldOblique|LightItalic|MediumItalic|Thin|Light|Book|Regular|Normal|Medium|Demi|Bold|Heavy|Black|Italic|Oblique|Condensed|Narrow)+$"
         )
 
         /**

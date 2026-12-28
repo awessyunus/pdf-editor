@@ -648,7 +648,7 @@ private fun InlineStyledTextContent(
     val geometricTransform = if (abs(style.horizontalScalingPercent - 100f) > 1.5f) {
         TextGeometricTransform(scaleX = (style.horizontalScalingPercent / 100f).coerceIn(0.6f, 1.5f))
     } else {
-        TextGeometricTransform.None
+        null
     }
 
     val composeTextStyle = TextStyle(

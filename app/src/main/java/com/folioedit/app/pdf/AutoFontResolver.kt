@@ -121,7 +121,7 @@ class AutoFontResolver(private val context: Context) {
                 val embeddedTf = loadFileTypeface(metadata.extractedEmbeddedTtfPath)
                 if (embeddedTf != null && typefaceSupportsText(embeddedTf, textToRender)) {
                     return ResolvedComposeFont(
-                        fontFamily = FontFamily(embeddedTf),
+                        fontFamily = FontFamily(androidx.compose.ui.text.font.Typeface(embeddedTf)),
                         fontWeight = FontWeight.Normal,
                         fontStyle = FontStyle.Normal,
                         sourceDescription = "Exact Embedded PDF Font"
@@ -174,7 +174,7 @@ class AutoFontResolver(private val context: Context) {
                 FontStyle.Normal
             }
             return ResolvedComposeFont(
-                fontFamily = FontFamily(loadedTypeface),
+                fontFamily = FontFamily(androidx.compose.ui.text.font.Typeface(loadedTypeface)),
                 fontWeight = composeWeight,
                 fontStyle = composeStyle,
                 sourceDescription = "Matched via ${target.familyLabel}"

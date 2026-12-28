@@ -542,12 +542,12 @@ class PdfTypographyExtractor(
     }
 
     companion object {
-        internal data class CleanFontNameResult(
+        data class CleanFontNameResult(
             val cleanFullName: String,
             val cleanFamilyName: String
         )
 
-        internal data class WeightAndStyleInfo(
+        data class WeightAndStyleInfo(
             val numericWeight: Int,
             val isItalic: Boolean,
             val isSerif: Boolean,

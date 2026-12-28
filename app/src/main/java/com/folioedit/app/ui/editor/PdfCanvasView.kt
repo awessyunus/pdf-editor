@@ -42,11 +42,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,30 +63,27 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextGeometricTransform
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.folioedit.app.model.AddedImageElement
-import com.folioedit.app.model.AddedTextBox
-import com.folioedit.app.model.AnnotationElement
 import com.folioedit.app.model.AnnotationKind
 import com.folioedit.app.model.DetectedTextBlock
 import com.folioedit.app.model.EditorTool
+import com.folioedit.app.model.PdfFontMetadata
 import com.folioedit.app.model.PdfVisualRect
 import com.folioedit.app.model.SelectedElement
-import com.folioedit.app.model.ShapeElement
 import com.folioedit.app.model.ShapeKind
 import com.folioedit.app.model.TextAlignmentOption
-import com.folioedit.app.model.TextBlockEdit
 import com.folioedit.app.model.TextStyleSpec
-import com.folioedit.app.ui.components.toComposeFontFamily
+import com.folioedit.app.pdf.AutoFontResolver
 import com.folioedit.app.ui.theme.LocalFolioWorkspacePalette
 import com.folioedit.app.viewmodel.FolioEditUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -96,6 +91,7 @@ fun PdfCanvasView(
     uiState: FolioEditUiState,
     isCompactOrMedium: Boolean,
     renderPage: suspend (pageIndex: Int, targetLongEdgePx: Int) -> Bitmap?,
+    resolveComposeFont: (PdfFontMetadata?, String, TextStyleSpec) -> AutoFontResolver.ResolvedComposeFont,
     onViewportChange: (zoom: Float, panX: Float, panY: Float) -> Unit,
     onResetViewport: () -> Unit,
     onZoomBy: (Float) -> Unit,
@@ -126,7 +122,6 @@ fun PdfCanvasView(
     val currentPanY by rememberUpdatedState(uiState.panY)
     val currentTool by rememberUpdatedState(uiState.activeTool)
 
-    // Choose high-DPI render target based on zoom so text stays crisp when zoomed in
     val targetDpiEdge = if (uiState.zoom > 1.85f) 2800 else 2048
     val pageBitmap by produceState<Bitmap?>(
         initialValue = null,
@@ -171,7 +166,6 @@ fun PdfCanvasView(
         val basePageWDp = with(density) { basePageW.toDp() }
         val basePageHDp = with(density) { basePageH.toDp() }
 
-        // Zoomable & pannable PDF paper sheet container
         Box(
             modifier = Modifier
                 .size(basePageWDp, basePageHDp)
@@ -379,18 +373,18 @@ fun PdfCanvasView(
                 }
             }
 
-            // 6. Edited Existing PDF Text Blocks (masks original region + renders live inline editor)
+            // 6. Edited Existing PDF Text Blocks (tightened glyph mask + auto-matched live font)
             for (edit in pageEdits.textEdits.values) {
                 val selectionKey = SelectedElement.ExistingText(pageIndex, edit.blockId)
                 val isSelected = uiState.selectedElement == selectionKey
                 val isInlineEditing = uiState.inlineEditingElementId == edit.blockId
 
-                // Background mask over original text bounding box
-                val maskPad = 1.8f
-                val maskLeftPx = ((edit.originalBounds.left - maskPad).coerceAtLeast(0f) * pointsToBasePx).roundToInt()
-                val maskTopPx = ((edit.originalBounds.top - maskPad).coerceAtLeast(0f) * pointsToBasePx).roundToInt()
-                val maskWDp = with(density) { ((edit.originalBounds.width + maskPad * 2f) * pointsToBasePx).toDp() }
-                val maskHDp = with(density) { ((edit.originalBounds.height + maskPad * 2f) * pointsToBasePx).toDp() }
+                // Tightened background mask matching exact glyph ascent/descent bounds
+                val maskRect = edit.tightMaskBounds
+                val maskLeftPx = (maskRect.left * pointsToBasePx).roundToInt()
+                val maskTopPx = (maskRect.top * pointsToBasePx).roundToInt()
+                val maskWDp = with(density) { (maskRect.width * pointsToBasePx).toDp() }
+                val maskHDp = with(density) { (maskRect.height * pointsToBasePx).toDp() }
 
                 Box(
                     modifier = Modifier
@@ -399,19 +393,27 @@ fun PdfCanvasView(
                         .background(Color(edit.sampledBackgroundArgb))
                 )
 
+                val resolvedFont = remember(
+                    edit.originalTypography.rawPdfFontName,
+                    edit.originalTypography.extractedEmbeddedTtfPath,
+                    edit.editedText,
+                    edit.style
+                ) {
+                    resolveComposeFont(edit.originalTypography, edit.editedText, edit.style)
+                }
+
+                val sizeRatio = (edit.style.fontSizePt / edit.originalTypography.renderedFontSizePt.coerceAtLeast(4f))
+                    .coerceIn(0.4f, 4f)
+                val lineHeightPt = (edit.originalTypography.lineSpacingPt * sizeRatio)
+                    .coerceAtLeast(edit.style.fontSizePt * 1.12f)
+
                 EditableOverlayFrame(
                     bounds = edit.editedBounds,
                     pointsToBasePx = pointsToBasePx,
                     isSelected = isSelected,
                     accentColor = palette.selectionAccent,
                     allowDrag = !isInlineEditing,
-                    onTap = {
-                        if (isSelected) {
-                            onSelectElement(selectionKey, true)
-                        } else {
-                            onSelectElement(selectionKey, true)
-                        }
-                    },
+                    onTap = { onSelectElement(selectionKey, true) },
                     onBeginDrag = {
                         onSelectElement(selectionKey, false)
                         onBeginBoundsDrag()
@@ -427,6 +429,8 @@ fun PdfCanvasView(
                     InlineStyledTextContent(
                         text = edit.editedText,
                         style = edit.style,
+                        resolvedFont = resolvedFont,
+                        lineHeightPt = lineHeightPt,
                         pointsToBasePx = pointsToBasePx,
                         isInlineEditing = isInlineEditing,
                         onTextChange = { onUpdateExistingText(pageIndex, edit.blockId, it) }
@@ -440,15 +444,17 @@ fun PdfCanvasView(
                 val isSelected = uiState.selectedElement == selectionKey
                 val isInlineEditing = uiState.inlineEditingElementId == textBox.id
 
+                val resolvedFont = remember(textBox.text, textBox.style) {
+                    resolveComposeFont(null, textBox.text, textBox.style)
+                }
+
                 EditableOverlayFrame(
                     bounds = textBox.bounds,
                     pointsToBasePx = pointsToBasePx,
                     isSelected = isSelected,
                     accentColor = palette.selectionAccent,
                     allowDrag = !isInlineEditing,
-                    onTap = {
-                        onSelectElement(selectionKey, isSelected)
-                    },
+                    onTap = { onSelectElement(selectionKey, isSelected) },
                     onBeginDrag = {
                         onSelectElement(selectionKey, false)
                         onBeginBoundsDrag()
@@ -473,6 +479,8 @@ fun PdfCanvasView(
                         InlineStyledTextContent(
                             text = textBox.text,
                             style = textBox.style,
+                            resolvedFont = resolvedFont,
+                            lineHeightPt = textBox.style.fontSizePt * 1.28f,
                             pointsToBasePx = pointsToBasePx,
                             isInlineEditing = isInlineEditing,
                             onTextChange = { onUpdateAddedTextBoxText(pageIndex, textBox.id, it) }
@@ -482,7 +490,6 @@ fun PdfCanvasView(
             }
         }
 
-        // Subtle extracting text indicator pill
         if (uiState.isExtractingTextBlocks) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -499,12 +506,11 @@ fun PdfCanvasView(
                 ) {
                     CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Detecting PDF text blocks…", style = MaterialTheme.typography.labelMedium)
+                    Text("Detecting PDF typography & blocks…", style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
 
-        // Portrait quick-format chip when an element is selected
         if (isCompactOrMedium && uiState.selectedElement != null && !uiState.isFocusMode) {
             Surface(
                 onClick = onOpenPortraitInspector,
@@ -535,7 +541,6 @@ fun PdfCanvasView(
             }
         }
 
-        // Discreet floating bottom navigation & zoom HUD (hidden in Focus Mode)
         if (!uiState.isFocusMode) {
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -626,27 +631,35 @@ fun PdfCanvasView(
 private fun InlineStyledTextContent(
     text: String,
     style: TextStyleSpec,
+    resolvedFont: AutoFontResolver.ResolvedComposeFont,
+    lineHeightPt: Float,
     pointsToBasePx: Float,
     isInlineEditing: Boolean,
     onTextChange: (String) -> Unit
 ) {
     val density = LocalDensity.current
-    val scaledSp = ((style.fontSizePt * pointsToBasePx) / density.density).coerceIn(7f, 72f).sp
-    val lineHeightSp = (scaledSp.value * 1.28f).sp
+    val scaledSp = ((style.fontSizePt * pointsToBasePx) / density.density).coerceIn(6f, 84f).sp
+    val lineHeightSp = ((lineHeightPt * pointsToBasePx) / density.density).coerceIn(scaledSp.value * 1.05f, 110f).sp
     val textAlign = when (style.alignment) {
         TextAlignmentOption.LEFT -> TextAlign.Start
         TextAlignmentOption.CENTER -> TextAlign.Center
         TextAlignmentOption.RIGHT -> TextAlign.End
     }
+    val geometricTransform = if (abs(style.horizontalScalingPercent - 100f) > 1.5f) {
+        TextGeometricTransform(scaleX = (style.horizontalScalingPercent / 100f).coerceIn(0.6f, 1.5f))
+    } else {
+        TextGeometricTransform.None
+    }
 
     val composeTextStyle = TextStyle(
-        fontFamily = style.fontFamily.toComposeFontFamily(),
+        fontFamily = resolvedFont.fontFamily,
         fontSize = scaledSp,
         lineHeight = lineHeightSp,
-        fontWeight = if (style.isBold) FontWeight.Bold else FontWeight.Normal,
-        fontStyle = if (style.isItalic) FontStyle.Italic else FontStyle.Normal,
+        fontWeight = resolvedFont.fontWeight,
+        fontStyle = resolvedFont.fontStyle,
         color = Color(style.colorArgb),
-        textAlign = textAlign
+        textAlign = textAlign,
+        textGeometricTransform = geometricTransform
     )
 
     if (isInlineEditing) {
@@ -786,7 +799,6 @@ private fun EditableOverlayFrame(
         }
 
         if (isSelected) {
-            // Top-right micro action buttons (Edit/Done + Delete)
             Row(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier
@@ -829,7 +841,6 @@ private fun EditableOverlayFrame(
                 }
             }
 
-            // Bottom-right corner resize handle
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
